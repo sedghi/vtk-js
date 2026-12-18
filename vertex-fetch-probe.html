@@ -1,0 +1,255 @@
+<!doctype html>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Vertex fetch probe</title>
+<style>
+  :root {
+    color-scheme: light dark;
+  }
+  body {
+    margin: 0;
+    padding: 16px;
+    font: 14px/1.4 system-ui, sans-serif;
+    background: Canvas;
+    color: CanvasText;
+  }
+  table {
+    border-collapse: collapse;
+    margin-top: 8px;
+  }
+  td,
+  th {
+    border: 1px solid GrayText;
+    padding: 4px 8px;
+    text-align: left;
+  }
+  .bad {
+    color: #c62828;
+    font-weight: 600;
+  }
+  .ok {
+    color: #2e7d32;
+    font-weight: 600;
+  }
+  pre {
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+</style>
+<h1>Vertex fetch probe</h1>
+<p>
+  Draws one full-screen quad (two triangles, six vertices) several ways and
+  checks that every pixel receives the texture coordinate of its position.
+  A driver that drops the last vertex of an interleaved buffer for an
+  attribute that does not start at byte 0 breaks the second triangle of
+  variant A.
+</p>
+<p id="renderer"></p>
+<table id="table">
+  <tr>
+    <th>Variant</th>
+    <th>Layout</th>
+    <th>Result</th>
+    <th>Wrong pixels</th>
+  </tr>
+</table>
+<pre id="json"></pre>
+<script>
+  // Runs without any library. window.vertexFetchProbe holds the result.
+  const SIZE = 64;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = SIZE;
+  const gl = canvas.getContext('webgl2', { antialias: false });
+  const out = (window.vertexFetchProbe = { done: false, variants: [] });
+  if (!gl) {
+    out.error = 'no WebGL2';
+    out.done = true;
+  } else {
+    const info = gl.getExtension('WEBGL_debug_renderer_info');
+    out.renderer = gl.getParameter(
+      info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER
+    );
+    out.userAgent = navigator.userAgent;
+    document.getElementById('renderer').textContent = out.renderer;
+
+    // Quad corners in vtk.js order: the polygon (0, 1, 3, 2) as the fan
+    // (0, 1, 3) and (0, 3, 2), flattened to six vertices.
+    const corners = [
+      [-1, -1, 0, 0],
+      [1, -1, 1, 0],
+      [-1, 1, 0, 1],
+      [1, 1, 1, 1],
+    ];
+    const order = [0, 1, 3, 0, 3, 2];
+    const pos = order.flatMap((i) => [corners[i][0], corners[i][1], 0]);
+    const tc = order.flatMap((i) => [corners[i][2], corners[i][3]]);
+    const interleaved = order.flatMap((i) => [
+      corners[i][0],
+      corners[i][1],
+      0,
+      corners[i][2],
+      corners[i][3],
+    ]);
+    const tcFirst = order.flatMap((i) => [
+      corners[i][2],
+      corners[i][3],
+      corners[i][0],
+      corners[i][1],
+      0,
+    ]);
+
+    function program(vs, fs) {
+      const p = gl.createProgram();
+      for (const [type, src] of [
+        [gl.VERTEX_SHADER, vs],
+        [gl.FRAGMENT_SHADER, fs],
+      ]) {
+        const s = gl.createShader(type);
+        gl.shaderSource(s, src);
+        gl.compileShader(s);
+        if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+          throw Error(gl.getShaderInfoLog(s));
+        gl.attachShader(p, s);
+      }
+      gl.bindAttribLocation(p, 0, 'position');
+      gl.bindAttribLocation(p, 1, 'tcoord');
+      gl.linkProgram(p);
+      if (!gl.getProgramParameter(p, gl.LINK_STATUS))
+        throw Error(gl.getProgramInfoLog(p));
+      return p;
+    }
+    const fs = `#version 300 es
+      precision highp float;
+      in vec2 uv;
+      out vec4 color;
+      void main() { color = vec4(uv, 0.0, 1.0); }`;
+    const withAttribute = program(
+      `#version 300 es
+      in vec3 position; in vec2 tcoord; out vec2 uv;
+      void main() { uv = tcoord; gl_Position = vec4(position, 1.0); }`,
+      fs
+    );
+    const fromPosition = program(
+      `#version 300 es
+      in vec3 position; out vec2 uv;
+      void main() { uv = position.xy * 0.5 + 0.5; gl_Position = vec4(position, 1.0); }`,
+      fs
+    );
+
+    function buffer(values, pad = 0) {
+      const data = new Float32Array(values);
+      const b = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, b);
+      gl.bufferData(gl.ARRAY_BUFFER, data.byteLength + pad, gl.STATIC_DRAW);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, data);
+      return b;
+    }
+
+    const variants = [
+      {
+        name: 'A',
+        layout: 'position + texture coordinate interleaved, stride 20, coordinate at byte 12, buffer of exactly 120 bytes (the vtk.js layout)',
+        setup() {
+          gl.useProgram(withAttribute);
+          gl.bindBuffer(gl.ARRAY_BUFFER, buffer(interleaved));
+          gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 20, 0);
+          gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 20, 12);
+          gl.enableVertexAttribArray(0);
+          gl.enableVertexAttribArray(1);
+        },
+      },
+      {
+        name: 'B',
+        layout: 'as A, with 256 bytes of padding after the data',
+        setup() {
+          gl.useProgram(withAttribute);
+          gl.bindBuffer(gl.ARRAY_BUFFER, buffer(interleaved, 256));
+          gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 20, 0);
+          gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 20, 12);
+          gl.enableVertexAttribArray(0);
+          gl.enableVertexAttribArray(1);
+        },
+      },
+      {
+        name: 'C',
+        layout: 'position and texture coordinate in two buffers, each from byte 0',
+        setup() {
+          gl.useProgram(withAttribute);
+          gl.bindBuffer(gl.ARRAY_BUFFER, buffer(pos));
+          gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 12, 0);
+          gl.bindBuffer(gl.ARRAY_BUFFER, buffer(tc));
+          gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 8, 0);
+          gl.enableVertexAttribArray(0);
+          gl.enableVertexAttribArray(1);
+        },
+      },
+      {
+        name: 'D',
+        layout: 'position only (buffer of exactly 120 bytes as A); the texture coordinate comes from the position in the vertex shader',
+        setup() {
+          gl.useProgram(fromPosition);
+          gl.bindBuffer(gl.ARRAY_BUFFER, buffer(interleaved));
+          gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 20, 0);
+          gl.enableVertexAttribArray(0);
+          gl.disableVertexAttribArray(1);
+        },
+      },
+      {
+        name: 'E',
+        layout: 'texture coordinate first (byte 0), position at byte 8, stride 20, exactly 120 bytes',
+        setup() {
+          gl.useProgram(withAttribute);
+          gl.bindBuffer(gl.ARRAY_BUFFER, buffer(tcFirst));
+          gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 20, 8);
+          gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 20, 0);
+          gl.enableVertexAttribArray(0);
+          gl.enableVertexAttribArray(1);
+        },
+      },
+    ];
+
+    const pixels = new Uint8Array(SIZE * SIZE * 4);
+    for (const v of variants) {
+      const vao = gl.createVertexArray();
+      gl.bindVertexArray(vao);
+      v.setup();
+      gl.viewport(0, 0, SIZE, SIZE);
+      gl.clearColor(0, 0, 1, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      gl.readPixels(0, 0, SIZE, SIZE, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      let wrong = 0;
+      let wrongUpperLeft = 0;
+      for (let y = 0; y < SIZE; y++)
+        for (let x = 0; x < SIZE; x++) {
+          const i = (y * SIZE + x) * 4;
+          const expectR = ((x + 0.5) / SIZE) * 255;
+          const expectG = ((y + 0.5) / SIZE) * 255;
+          const bad =
+            Math.abs(pixels[i] - expectR) > 3 ||
+            Math.abs(pixels[i + 1] - expectG) > 3 ||
+            pixels[i + 2] > 3;
+          if (bad) {
+            wrong++;
+            if (y > x) wrongUpperLeft++;
+          }
+        }
+      const result = {
+        name: v.name,
+        layout: v.layout,
+        ok: wrong === 0,
+        wrong,
+        wrongUpperLeft,
+        glError: gl.getError(),
+      };
+      out.variants.push(result);
+      const row = document.createElement('tr');
+      row.innerHTML = `<td>${v.name}</td><td>${v.layout}</td><td class="${result.ok ? 'ok' : 'bad'}">${result.ok ? 'right' : 'wrong'}</td><td>${wrong} of ${SIZE * SIZE} (${wrongUpperLeft} above the diagonal)</td>`;
+      document.getElementById('table').appendChild(row);
+      gl.bindVertexArray(null);
+      gl.deleteVertexArray(vao);
+    }
+    out.done = true;
+    document.getElementById('json').textContent = JSON.stringify(out, null, 1);
+  }
+</script>
